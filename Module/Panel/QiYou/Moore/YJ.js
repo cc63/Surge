@@ -1,271 +1,147 @@
 /**
- * 实时油价查询脚本 - 优化版
- * 兼容 Surge、Loon
+ * 实时油价查询脚本（Surge / Loon）
  * 原作者：@RS0485
- * 优化版本
+ *
+ * 地区优先级：脚本参数 > 持久化存储(yj) > 默认值
+ * 地区格式示例：shanxi-3/xian
  */
 
-class GasPriceQuery {
-    constructor() {
-        this.defaultRegion = 'shanxi-3/xian';
-        this.baseUrl = 'http://m.qiyoujiage.com';
-        this.storageKey = 'yj';
-        this.headers = {
-            'referer': 'http://m.qiyoujiage.com/',
+const CONFIG = {
+    defaultRegion: 'shanxi-3/xian',
+    baseUrl: 'http://m.qiyoujiage.com',
+    regionKey: 'yj',
+    cacheKey: 'yj_cache',
+    timeoutSec: 4,   // 单次请求超时
+    retries: 1,      // 失败后重试次数
+    // 显示顺序：0号、92号、95号
+    fuels: [/(^|[^\d-])0号/, /92号/, /95号/]
+};
+
+const isLoon = typeof $loon !== 'undefined';
+
+function readStore(key) {
+    try {
+        return $persistentStore.read(key) || '';
+    } catch (e) {
+        return '';
+    }
+}
+
+function writeStore(value, key) {
+    try {
+        $persistentStore.write(value, key);
+    } catch (e) {
+        console.log('写入缓存失败: ' + e.message);
+    }
+}
+
+function getRegion() {
+    const arg = typeof $argument === 'string' ? $argument.trim() : '';
+    const region = arg || readStore(CONFIG.regionKey).trim() || CONFIG.defaultRegion;
+    return region.replace(/^region=/, '').replace(/^\/+|\/+$|\.shtml$/g, '');
+}
+
+function parsePrices(html) {
+    const regex = /<dt>([^<]*?油)<\/dt>\s*<dd>\s*([\d.]+)\s*\(元\)<\/dd>/g;
+    const prices = [];
+    let m;
+    while ((m = regex.exec(html)) !== null) {
+        prices.push({ name: m[1].trim(), value: m[2] });
+    }
+    return prices;
+}
+
+function parseAdjustment(html) {
+    const block = html.match(/<div class="tishi">([\s\S]*?)<\/div>/);
+    if (!block) return '暂无调价信息';
+    const text = block[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+    const date = text.match(/(\d{1,2}月\d{1,2}日)(\d{1,2}时)?/);
+    const trend = /下调|下降|下跌|降低|降价/.test(text) ? '下调'
+        : /上调|上升|上涨|升高|涨价/.test(text) ? '上调' : '';
+    const range = text.match(/([\d.]+)元\/升\s*[-~～至到]\s*([\d.]+)元\/升/);
+    const single = text.match(/[\d.]+元\/(升|吨)/);
+    const amount = range ? `${range[1]}-${range[2]}元/升` : single ? single[0] : '';
+    const stalled = /搁浅/.test(text) ? '(搁浅)' : '';
+
+    const parts = [];
+    if (date) parts.push(date[1] + (date[2] || '24时'));
+    if (amount || stalled) parts.push(trend + amount + stalled);
+    return parts.join(' ') || '调价信息待更新';
+}
+
+function formatContent(prices, adjustment) {
+    let picked = CONFIG.fuels
+        .map(re => prices.find(p => re.test(p.name)))
+        .filter(Boolean);
+    if (picked.length === 0) picked = prices; // 名称对不上时全部显示
+    return picked
+        .map(p => `${p.name}  ${p.value} 元/升`)
+        .concat(adjustment)
+        .join('\n');
+}
+
+function panel(title, content, ok) {
+    return {
+        title,
+        content,
+        icon: ok ? 'fuelpump.fill' : 'exclamationmark.triangle.fill',
+        'icon-color': ok ? '#CA3A05' : '#FF3B30'
+    };
+}
+
+// 查询失败时优先显示同一地区上次成功的结果
+function fail(region, message) {
+    console.log('查询失败: ' + message);
+    try {
+        const cache = JSON.parse(readStore(CONFIG.cacheKey));
+        if (cache.region === region) {
+            return $done(panel(`油价（缓存 ${cache.time}）`, cache.content, true));
+        }
+    } catch (e) {
+        // 没有缓存
+    }
+    $done(panel('油价查询失败', message, false));
+}
+
+function query(region, retriesLeft) {
+    const url = `${CONFIG.baseUrl}/${region}.shtml`;
+    console.log('查询URL: ' + url);
+
+    $httpClient.get({
+        url,
+        // Surge 的超时单位是秒，Loon 是毫秒
+        timeout: isLoon ? CONFIG.timeoutSec * 1000 : CONFIG.timeoutSec,
+        headers: {
+            'referer': CONFIG.baseUrl + '/',
             'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        };
-    }
-
-    /**
-     * 获取地区配置
-     * 优先级：参数 > 持久化存储 > 默认值
-     */
-    getRegion() {
-        // 1. 检查脚本参数
-        if (typeof $argument !== 'undefined' && $argument.trim()) {
-            return $argument.trim();
         }
-
-        // 2. 检查持久化存储
+    }, (error, response, data) => {
         try {
-            const storedRegion = $persistentStore?.read(this.storageKey);
-            if (storedRegion && storedRegion.trim()) {
-                console.log('使用存储的地区配置:', storedRegion);
-                return storedRegion.trim();
-            }
-        } catch (error) {
-            console.log('读取存储配置失败:', error.message);
-        }
-
-        // 3. 使用默认值
-        return this.defaultRegion;
-    }
-
-    /**
-     * 解析油价数据
-     */
-    parsePrices(htmlData) {
-        const priceRegex = /<dl>[\s\S]*?<dt>(.*?油)<\/dt>[\s\S]*?<dd>(.*?)\(元\)<\/dd>/g;
-        const prices = [];
-        let match;
-
-        while ((match = priceRegex.exec(htmlData)) !== null) {
-            if (match[1] && match[2]) {
-                prices.push({
-                    name: match[1].trim(),
-                    value: `${match[2].trim()} 元/升`
-                });
-            }
-        }
-
-        return prices;
-    }
-
-    /**
-     * 解析价格调整信息
-     */
-    parseAdjustmentInfo(htmlData) {
-        const adjustRegex = /<div class="tishi">\s*<span>(.*?)<\/span><br\/>([\s\S]*?)<br\//;
-        const match = htmlData.match(adjustRegex);
-
-        if (!match || match.length < 3) {
-            return '暂无调价信息';
-        }
-
-        try {
-            // 合并两部分信息进行整体解析
-            const fullText = `${match[1].trim()} ${match[2].trim()}`;
-            console.log('完整调价信息:', fullText);
-
-            // 解析调价日期 - 匹配常见格式
-            let adjustDate = '';
-            
-            // 格式: "下次油价7月29日24时调整"
-            let dateMatch = fullText.match(/(\d{1,2}月\d{1,2}日)(?:\d{1,2}时)?调整/);
-            if (dateMatch) {
-                adjustDate = `${dateMatch[1]}24时`;
-            } else {
-                // 格式: "2024年7月29日24时"
-                dateMatch = fullText.match(/(\d{4}年\d{1,2}月\d{1,2}日(?:\d{1,2}时)?)/);
-                if (dateMatch) {
-                    adjustDate = dateMatch[1];
-                    if (!adjustDate.includes('时')) {
-                        adjustDate += '24时';
-                    }
-                } else {
-                    // 格式: "7月29日"
-                    dateMatch = fullText.match(/(\d{1,2}月\d{1,2}日)/);
-                    if (dateMatch) {
-                        adjustDate = `${dateMatch[1]}24时`;
-                    }
-                }
+            const status = response && (response.status || response.statusCode);
+            if (error || status !== 200 || !data) {
+                if (retriesLeft > 0) return query(region, retriesLeft - 1);
+                return fail(region, error ? '网络请求失败' : `服务器响应异常 (${status})`);
             }
 
-            // 解析调价趋势和幅度
-            let trend = '';
-            let adjustValue = '';
-            let adjustStatus = '';
-
-            // 判断调价方向
-            if (/下降|下调|下跌|降低|降价/.test(fullText)) {
-                trend = '下调';
-            } else if (/上升|上调|上涨|升高|涨价/.test(fullText)) {
-                trend = '上调';
-            }
-
-            // 提取调价幅度
-            const valueMatch1 = fullText.match(/([\d.]+)元\/升\s*[-至到]\s*([\d.]+)元\/升/);
-            if (valueMatch1) {
-                adjustValue = `${valueMatch1[1]}-${valueMatch1[2]}元/升`;
-            } else {
-                const singleLiterMatch = fullText.match(/([\d.]+)元\/升/);
-                if (singleLiterMatch) {
-                    adjustValue = singleLiterMatch[0];
-                } else {
-                    const tonMatch = fullText.match(/([\d.]+)元\/吨/);
-                    if (tonMatch) {
-                        adjustValue = tonMatch[0];
-                    }
-                }
-            }
-
-            // 检查调价状态 - 只有原文中确实包含"搁浅"才显示
-            if (/搁浅/.test(fullText)) {
-                adjustStatus = '(搁浅)';
-            }
-
-            // 构建最终信息
-            let result = [];
-            
-            if (adjustDate) {
-                result.push(adjustDate);
-            }
-            
-            if (trend && adjustValue) {
-                result.push(`${trend}${adjustValue}${adjustStatus}`);
-            } else if (adjustValue) {
-                result.push(`${adjustValue}${adjustStatus}`);
-            }
-
-            const finalResult = result.join(' ') || '调价信息待更新';
-            console.log('解析结果:', finalResult);
-            
-            return finalResult;
-            
-        } catch (error) {
-            console.log('解析调价信息失败:', error.message);
-            return '调价信息解析失败';
-        }
-    }
-
-/**
- * 格式化输出内容
- */
-formatContent(prices, adjustmentInfo) {
-    const order = [3, 0, 1]; // 4、1、2（数组下标）
-    const priceLines = order
-        .filter(i => prices[i])
-        .map(i => `${prices[i].name}  ${prices[i].value}`);
-
-    return [...priceLines, adjustmentInfo].join('\n');
-}
-
-    /**
-     * 执行查询
-     */
-    async query() {
-        const region = this.getRegion();
-        const queryUrl = `${this.baseUrl}/${region}.shtml`;
-
-        console.log('查询URL:', queryUrl);
-
-        $httpClient.get({
-            url: queryUrl,
-            headers: this.headers,
-            timeout: 10000 // 10秒超时
-        }, (error, response, data) => {
-            this.handleResponse(error, response, data, queryUrl);
-        });
-    }
-
-    /**
-     * 处理响应
-     */
-    handleResponse(error, response, data, queryUrl) {
-        if (error) {
-            console.log('网络请求失败:', error);
-            this.sendError('网络请求失败，请检查网络连接');
-            return;
-        }
-
-        if (!response || response.status !== 200) {
-            console.log('HTTP响应异常:', response?.status);
-            this.sendError('服务器响应异常');
-            return;
-        }
-
-        if (!data || data.trim() === '') {
-            console.log('响应数据为空');
-            this.sendError('获取数据失败');
-            return;
-        }
-
-        try {
-            const prices = this.parsePrices(data);
-            
+            const prices = parsePrices(data);
             if (prices.length === 0) {
-                console.log('未能解析到油价数据');
-                this.sendError('数据解析失败，可能网站结构已变更');
-                return;
+                return fail(region, '数据解析失败，请检查地区配置');
             }
 
-            if (prices.length < 4) {
-                console.log(`油价数据不完整，只获取到${prices.length}条记录`);
-            }
-
-            const adjustmentInfo = this.parseAdjustmentInfo(data);
-            const content = this.formatContent(prices, adjustmentInfo);
-
-            const result = {
-                title: '今日油价',
-                content: content,
-                icon: 'fuelpump.fill',
-                'icon-color': '#CA3A05'
-            };
-
-            console.log('查询成功，返回结果');
-            $done(result);
-
-        } catch (parseError) {
-            console.log('数据处理失败:', parseError.message);
-            this.sendError('数据处理失败');
+            const content = formatContent(prices, parseAdjustment(data));
+            const now = new Date();
+            const time = `${now.getMonth() + 1}/${now.getDate()}`;
+            writeStore(JSON.stringify({ region, content, time }), CONFIG.cacheKey);
+            $done(panel('今日油价', content, true));
+        } catch (e) {
+            fail(region, '数据处理失败: ' + e.message);
         }
-    }
-
-    /**
-     * 发送错误信息
-     */
-    sendError(message) {
-        const errorResult = {
-            title: '油价查询失败',
-            content: message,
-            icon: 'exclamationmark.triangle.fill',
-            'icon-color': '#FF3B30'
-        };
-        $done(errorResult);
-    }
+    });
 }
 
-// 执行查询
 try {
-    const gasPrice = new GasPriceQuery();
-    gasPrice.query();
-} catch (error) {
-    console.log('脚本执行失败:', error.message);
-    $done({
-        title: '油价查询失败',
-        content: '脚本执行异常',
-        icon: 'exclamationmark.triangle.fill',
-        'icon-color': '#FF3B30'
-    });
+    query(getRegion(), CONFIG.retries);
+} catch (e) {
+    $done(panel('油价查询失败', '脚本执行异常: ' + e.message, false));
 }
