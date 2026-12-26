@@ -1,49 +1,57 @@
-// IP信息查询脚本 - 使用ip-api.com接口
-const url = "http://ip-api.com/json";
-$httpClient.get(url, (error, response, data) => {
-    if (error) {
-        console.error('请求错误：', error);
-        return $done();
+// IP 信息查询面板脚本，接口：ip-api.com
+const URL = "http://ip-api.com/json?lang=zh-CN&fields=status,message,country,countryCode,city,isp,query";
+
+$httpClient.get(URL, (error, response, data) => {
+    try {
+        if (error) throw new Error(String(error));
+        if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
+
+        const info = JSON.parse(data);
+        if (info.status !== "success") throw new Error(info.message || "查询失败");
+
+        done(
+            "节点信息",
+            [
+                `IP地址：${info.query}`,
+                `运营商：${cleanIsp(info.isp)}`,
+                `所在地：${formatLocation(info)}`
+            ].join("\n"),
+            "globe.asia.australia",
+            "#3D90ED"
+        );
+    } catch (e) {
+        console.log(`IP查询失败：${e.message}`);
+        done("节点信息", `查询失败：${e.message}`, "exclamationmark.triangle", "#FF9500");
     }
-    
-    const jsonData = JSON.parse(data);
-    const { country, countryCode, city, isp, query: ip } = jsonData;
-    
-    // 生成国旗emoji和位置信息
-    const emoji = getFlagEmoji(countryCode);
-    const location = (country === city) ? `${emoji} │ ${country}` : `${emoji} ${countryCode} │ ${city}`;
-    const cleanedIsp = cleanIspInfo(isp);
-    
-    const body = {
-        title: "节点信息",
-        content: `IP地址：${ip}\n运营商：${cleanedIsp}\n所在地：${location}`,
-        icon: "globe.asia.australia",
-        'icon-color': '#3D90ED'
-    };
-    
-    $done(body);
 });
 
-// 根据国家代码生成国旗emoji
-function getFlagEmoji(countryCode) {
-    // 特殊处理台湾
-    if (countryCode.toUpperCase() === 'TW') {
-        countryCode = 'CN';
-    }
-    
-    return String.fromCodePoint(
-        ...countryCode.toUpperCase().split('').map(char => 127397 + char.charCodeAt())
-    );
+function done(title, content, icon, color) {
+    $done({ title, content, icon, "icon-color": color });
 }
 
-// 清理ISP信息，去除多余的描述文字
-function cleanIspInfo(isp) {
-    return isp
-        // 去除完整词汇
-        .replace(/\b(Mass internet|Communications?|Company|information|international|Technolog(y|ies)|ESolutions?|Services Limited|Magix Services)\b/gi, '')
-        // 简化过长词汇
-        .replace(/(,|\.com|munications?)/gi, '')
-        // 合并多余空格
-        .replace(/\s+/g, ' ')
+// 城市为空或与国家同名（如新加坡、香港）时只显示国家
+function formatLocation({ country, countryCode = "", city }) {
+    const flag = getFlag(countryCode);
+    return !city || city === country
+        ? `${flag} │ ${country}`
+        : `${flag} ${countryCode} │ ${city}`;
+}
+
+function getFlag(code) {
+    let cc = code.toUpperCase();
+    if (cc === "TW") cc = "CN";
+    if (!/^[A-Z]{2}$/.test(cc)) return "🌐";
+    return String.fromCodePoint(...[...cc].map(c => 127397 + c.charCodeAt(0)));
+}
+
+// 精简运营商名称；如果全部被清掉，则保留原名
+function cleanIsp(isp = "") {
+    const cleaned = isp
+        .replace(/telecommunications?/gi, "Telecom")
+        .replace(/\b(Mass internet|Communications?|Company|Information|International|Technolog(y|ies)|E?Solutions?|Services Limited|Magix Services|Limited|Ltd|Co|Inc|LLC)\b\.?/gi, "")
+        .replace(/\.com\b|,/gi, "")
+        .replace(/\s+/g, " ")
+        .replace(/[\s.&-]+$/, "")
         .trim();
+    return cleaned || isp || "未知";
 }
